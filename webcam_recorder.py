@@ -13,6 +13,7 @@ WebCam MaxCompress — Запись видео с веб-камеры с мак�
 - Сворачивание в системный трей, горячие клавиши (F9 — старт/стоп), сохранение настроек
 """
 
+from collections import deque
 import json
 import os
 import queue
@@ -23,7 +24,7 @@ import sys
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import cv2
 import tkinter as tk
@@ -53,7 +54,6 @@ RESOLUTIONS = [
 
 FPS_OPTIONS = [5, 10, 15, 24, 30, 60]
 
-# (Название в UI, ffmpeg_codec, тип_кодека)
 CODECS: Dict[str, Tuple[str, str]] = {
     "H.265 / HEVC (макс. сжатие, CPU)": ("libx265", "cpu_hevc"),
     "H.264 / AVC (совместимость Win 7+, CPU)": ("libx264", "cpu_avc"),
@@ -79,7 +79,7 @@ SPLIT_OPTIONS = {
     "Каждый 1 час": 60 * 60,
 }
 
-MIN_FREE_SPACE_BYTES = 300 * 1024 * 1024  # Порог 300 МБ для остановки или кольцевой очистки
+MIN_FREE_SPACE_BYTES = 300 * 1024 * 1024  # Порог 300 МБ
 CONFIG_FILENAME = "webcam_maxcompress_config.json"
 
 
@@ -148,7 +148,7 @@ def estimate_bitrate_bps(
     is_hevc = codec_kind in ("cpu_hevc",) or "hevc" in codec_kind
     codec_factor = 0.62 if is_hevc else 1.0
     if codec_kind in ("nvenc", "qsv", "amf"):
-        codec_factor *= 1.15  # Аппаратные кодеки обычно чуть крупнее программных при том же качестве
+        codec_factor *= 1.15
 
     preset_factors = {
         "ultrafast": 1.35,
@@ -242,20 +242,25 @@ class WebcamRecorderApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("WebCam MaxCompress — Запись с веб-камеры (Win 7–11)")
-        self.root.geometry("1020x740")
+        self.root.geometry("1040x720")
         self.root.minsize(920, 660)
 
         self.ffmpeg_path = self._resolve_ffmpeg()
         self.config_path = get_config_path()
+        self.log_entries: Deque[str] = deque(maxlen=800)
+        self.log_window: Optional[tk.Toplevel] = None
+        self.log_text: Optional[tk.Text] = None
 
         self.cap: Optional[cv2.VideoCapture] = None
         self.preview_running = False
         self.is_recording = False
+        self.is_stopping = False
         self.recording_start_time = 0.0
         self.segment_start_time = 0.0
         self.current_output_file = ""
         self.ffmpeg_proc: Optional[subprocess.Popen] = None
-        self.frame_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=60)
+        self.ffmpeg_stderr_tail: Deque[str] = deque(maxlen=30)
+        self.frame_queue: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=60)
         self.writer_thread: Optional[threading.Thread] = None
         self.actual_width = 640
         self.actual_height = 480
@@ -291,8 +296,8 @@ class WebcamRecorderApp:
         self.split_var = tk.StringVar(value=list(SPLIT_OPTIONS.keys())[0])
         self.loop_rec_var = tk.BooleanVar(value=False)
         self.motion_only_var = tk.BooleanVar(value=False)
-        self.motion_sens_var = tk.IntVar(value=5)  # 1..10
-        self.motion_hold_var = tk.IntVar(value=8)  # секунд удержания
+        self.motion_sens_var = tk.IntVar(value=5)
+        self.motion_hold_var = tk.IntVar(value=8)
 
         self.free_space_var = tk.StringVar(value="—")
         self.est_bitrate_var = tk.StringVar(value="—")
@@ -301,6 +306,8 @@ class WebcamRecorderApp:
         self.rec_timer_var = tk.StringVar(value="00:00:00 | 0.00 МБ")
 
         self._load_config()
+        self.log("Запуск программы. Python {}, OS: {}".format(sys.version.split()[0], sys.platform))
+        self.log("FFmpeg: {}".format(self.ffmpeg_path))
         self._build_ui()
         self._bind_recalc_events()
         self.refresh_devices()
@@ -311,6 +318,84 @@ class WebcamRecorderApp:
 
         self.root.bind("<F9>", lambda e: self.toggle_recording())
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def log(self, message: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        entry = "[{}] {}".format(ts, message)
+        self.log_entries.append(entry)
+        if self.log_text is not None and self.log_window is not None:
+            try:
+                if self.log_window.winfo_exists():
+                    self.log_text.config(state=tk.NORMAL)
+                    self.log_text.insert(tk.END, entry + "\n")
+                    self.log_text.see(tk.END)
+                    self.log_text.config(state=tk.DISABLED)
+            except Exception:
+                pass
+
+    def open_logs_window(self) -> None:
+        if self.log_window is not None and self.log_window.winfo_exists():
+            self.log_window.lift()
+            self.log_window.focus_force()
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("Логи отладки — WebCam MaxCompress")
+        win.geometry("760x440")
+        self.log_window = win
+
+        frame = ttk.Frame(win, padding=8)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        text_frame = ttk.Frame(frame)
+        text_frame.pack(fill=tk.BOTH, expand=True)
+
+        scrollbar = ttk.Scrollbar(text_frame)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        txt = tk.Text(
+            text_frame,
+            wrap=tk.WORD,
+            font=("Consolas", 9),
+            yscrollcommand=scrollbar.set,
+        )
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.config(command=txt.yview)
+
+        txt.insert(tk.END, "\n".join(self.log_entries) + ("\n" if self.log_entries else ""))
+        txt.see(tk.END)
+        txt.config(state=tk.DISABLED)
+        self.log_text = txt
+
+        btn_bar = ttk.Frame(frame, padding=(0, 8, 0, 0))
+        btn_bar.pack(fill=tk.X)
+
+        def copy_logs() -> None:
+            content = "\n".join(self.log_entries)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(content)
+            messagebox.showinfo("Логи", "Логи скопированы в буфер обмена.", parent=win)
+
+        def save_logs() -> None:
+            path = filedialog.asksaveasfilename(
+                parent=win,
+                defaultextension=".log",
+                filetypes=[("Log files", "*.log"), ("Text files", "*.txt")],
+                initialfile="webcam_debug_{}.log".format(datetime.now().strftime("%Y%m%d_%H%M%S")),
+            )
+            if path:
+                with open(path, "w", encoding="utf-8") as lf:
+                    lf.write("\n".join(self.log_entries) + "\n")
+
+        def clear_logs() -> None:
+            self.log_entries.clear()
+            txt.config(state=tk.NORMAL)
+            txt.delete("1.0", tk.END)
+            txt.config(state=tk.DISABLED)
+
+        ttk.Button(btn_bar, text="Копировать", command=copy_logs).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btn_bar, text="Сохранить в файл...", command=save_logs).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btn_bar, text="Очистить", command=clear_logs).pack(side=tk.LEFT)
 
     def _resolve_ffmpeg(self) -> str:
         base_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -380,14 +465,22 @@ class WebcamRecorderApp:
         main_frame = ttk.Frame(self.root, padding=10)
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        left_frame = ttk.Frame(main_frame)
-        left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 10))
+        # ВАЖНО: сначала упаковываем правую панель с фиксированной шириной,
+        # чтобы предпросмотр камеры никогда не выталкивал её за пределы окна!
+        right_frame = ttk.Frame(main_frame, width=385)
+        right_frame.pack(side=tk.RIGHT, fill=tk.Y, padx=(10, 0))
+        right_frame.pack_propagate(False)
 
-        preview_box = ttk.LabelFrame(left_frame, text="Предпросмотр камеры", padding=6)
-        preview_box.pack(fill=tk.BOTH, expand=True)
+        left_frame = ttk.Frame(main_frame)
+        left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # Контейнер предпросмотра с отключённой пропагацией размера
+        self.preview_box = ttk.LabelFrame(left_frame, text="Предпросмотр камеры", padding=6)
+        self.preview_box.pack(fill=tk.BOTH, expand=True)
+        self.preview_box.pack_propagate(False)
 
         self.preview_label = ttk.Label(
-            preview_box, text="Загрузка камеры...", anchor=tk.CENTER
+            self.preview_box, text="Загрузка камеры...", anchor=tk.CENTER
         )
         self.preview_label.pack(fill=tk.BOTH, expand=True)
 
@@ -404,6 +497,10 @@ class WebcamRecorderApp:
                 ctrl_frame, text="Свернуть в трей", command=self.hide_to_tray
             ).pack(side=tk.LEFT, padx=(0, 8))
 
+        ttk.Button(
+            ctrl_frame, text="Логи", command=self.open_logs_window
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
         self.lbl_rec_timer = ttk.Label(
             ctrl_frame, textvariable=self.rec_timer_var, font=("Segoe UI", 10, "bold")
         )
@@ -412,11 +509,6 @@ class WebcamRecorderApp:
         ttk.Label(left_frame, textvariable=self.status_var, foreground="#333333").pack(
             fill=tk.X, pady=(6, 0)
         )
-
-        # Правая панель с прокруткой не нужна, компактно размещаем блоки
-        right_frame = ttk.Frame(main_frame, width=385)
-        right_frame.pack(side=tk.RIGHT, fill=tk.Y)
-        right_frame.pack_propagate(False)
 
         # 1. Камера и видео
         cam_box = ttk.LabelFrame(right_frame, text="Камера и параметры видео", padding=8)
@@ -670,10 +762,11 @@ class WebcamRecorderApp:
         self.est_time_var.set("~ " + format_duration(est_seconds))
 
     def refresh_devices(self) -> None:
-        if self.is_recording:
+        if self.is_recording or self.is_stopping:
             return
 
         dshow_videos, dshow_audios = list_dshow_devices(self.ffmpeg_path)
+        self.log("DirectShow камеры: {} | микрофоны: {}".format(dshow_videos, dshow_audios))
         self.cameras.clear()
 
         if dshow_videos:
@@ -712,7 +805,7 @@ class WebcamRecorderApp:
         return None
 
     def _switch_camera(self) -> None:
-        if self.is_recording:
+        if self.is_recording or self.is_stopping:
             return
         if self.cap is not None:
             self.cap.release()
@@ -734,7 +827,7 @@ class WebcamRecorderApp:
         self._apply_camera_settings()
 
     def _apply_camera_settings(self) -> None:
-        if self.cap is None or self.is_recording:
+        if self.cap is None or self.is_recording or self.is_stopping:
             return
         w, h = self._get_selected_resolution()
         fps = int(self.fps_var.get())
@@ -744,6 +837,9 @@ class WebcamRecorderApp:
 
         self.actual_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or w
         self.actual_height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or h
+        self.log("Камера настроена: запрошено {}x{}@{} FPS, фактически {}x{}".format(
+            w, h, fps, self.actual_width, self.actual_height
+        ))
         self.status_var.set(
             "Активное разрешение: {}x{} @ {} FPS (F9 — запись)".format(
                 self.actual_width, self.actual_height, fps
@@ -762,7 +858,6 @@ class WebcamRecorderApp:
         delta = cv2.absdiff(self.prev_gray, gray)
         self.prev_gray = gray
 
-        # Чувствительность 1..10 -> порог пиксельной разницы и доли изменённой площади
         sens = int(self.motion_sens_var.get())
         thresh_val = max(10, 40 - sens * 3)
         _, thresh = cv2.threshold(delta, thresh_val, 255, cv2.THRESH_BINARY)
@@ -813,13 +908,16 @@ class WebcamRecorderApp:
                     )
 
                 if self.is_recording and should_write:
-                    self.actual_height, self.actual_width = frame.shape[:2]
+                    fh, fw = frame.shape[:2]
+                    if fw != self.actual_width or fh != self.actual_height:
+                        rec_frame = cv2.resize(frame, (self.actual_width, self.actual_height))
+                    else:
+                        rec_frame = frame
                     try:
-                        self.frame_queue.put_nowait(frame.tobytes())
+                        self.frame_queue.put_nowait(rec_frame.tobytes())
                     except queue.Full:
                         pass
 
-                # Отрисовка индикатора на предпросмотре (в файл не попадает, если рисовать на копии)
                 if not self.is_hidden_to_tray:
                     disp = frame.copy()
                     if self.motion_only_var.get():
@@ -836,19 +934,24 @@ class WebcamRecorderApp:
                             cv2.LINE_AA,
                         )
 
-                    rgb = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
-                    img = Image.fromarray(rgb)
-                    lw = max(320, self.preview_label.winfo_width())
-                    lh = max(240, self.preview_label.winfo_height())
-                    img.thumbnail((lw, lh), Image.BILINEAR)
-                    imgtk = ImageTk.PhotoImage(image=img)
-                    self.preview_label.imgtk = imgtk
-                    self.preview_label.config(image=imgtk, text="")
+                    # Берём размеры строго из preview_box (у него pack_propagate(False)),
+                    # чтобы картинка никогда не расширяла окно!
+                    box_w = self.preview_box.winfo_width() - 16
+                    box_h = self.preview_box.winfo_height() - 28
+                    if box_w > 40 and box_h > 40:
+                        rgb = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
+                        img = Image.fromarray(rgb)
+                        img.thumbnail((box_w, box_h), Image.BILINEAR)
+                        imgtk = ImageTk.PhotoImage(image=img)
+                        self.preview_label.imgtk = imgtk
+                        self.preview_label.config(image=imgtk, text="")
 
         delay_ms = max(15, int(1000 / max(1, int(self.fps_var.get()))))
         self.root.after(delay_ms, self._update_preview_frame)
 
     def toggle_recording(self) -> None:
+        if self.is_stopping:
+            return
         if self.is_recording:
             self.stop_recording()
         else:
@@ -867,7 +970,6 @@ class WebcamRecorderApp:
         self.scale_crf.config(state=tk.NORMAL if state != "disabled" else tk.DISABLED)
 
     def _free_oldest_recordings(self) -> bool:
-        """Удаляет самый старый файл rec_*.mp4 в папке сохранения при включённой кольцевой записи."""
         save_dir = self.save_dir_var.get()
         try:
             candidates = []
@@ -884,6 +986,19 @@ class WebcamRecorderApp:
             pass
         return False
 
+    def _drain_stderr(self, proc: subprocess.Popen) -> None:
+        """Постоянно вычитывает stderr FFmpeg, чтобы буфер канала не переполнялся и не возникал deadlock."""
+        if proc.stderr is None:
+            return
+        try:
+            for raw_line in iter(proc.stderr.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line:
+                    self.ffmpeg_stderr_tail.append(line)
+                    self.root.after(0, lambda l=line: self.log("[FFmpeg] " + l))
+        except Exception:
+            pass
+
     def _spawn_ffmpeg_segment(self) -> bool:
         save_dir = self.save_dir_var.get()
         if not os.path.isdir(save_dir):
@@ -894,6 +1009,7 @@ class WebcamRecorderApp:
         self.current_output_file = os.path.join(
             save_dir, "rec_{}.mp4".format(timestamp)
         )
+        self.ffmpeg_stderr_tail.clear()
 
         w, h = self.actual_width, self.actual_height
         fps = int(self.fps_var.get())
@@ -904,6 +1020,8 @@ class WebcamRecorderApp:
         cmd = [
             self.ffmpeg_path,
             "-y",
+            "-loglevel",
+            "warning",
             "-f",
             "rawvideo",
             "-vcodec",
@@ -936,7 +1054,11 @@ class WebcamRecorderApp:
         elif codec_kind == "amf":
             cmd.extend(["-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf)])
 
-        cmd.extend(["-pix_fmt", "yuv420p", "-movflags", "+frag_keyframe+empty_moov"])
+        cmd.extend([
+            "-pix_fmt", "yuv420p",
+            "-flush_packets", "1",
+            "-movflags", "+frag_keyframe+empty_moov",
+        ])
 
         if "hevc" in codec or "265" in codec:
             cmd.extend(["-tag:v", "hvc1"])
@@ -946,6 +1068,7 @@ class WebcamRecorderApp:
 
         cmd.append(self.current_output_file)
 
+        self.log("Запуск FFmpeg: " + " ".join(cmd))
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             self.ffmpeg_proc = subprocess.Popen(
@@ -955,12 +1078,13 @@ class WebcamRecorderApp:
                 stderr=subprocess.PIPE,
                 creationflags=creation_flags,
             )
-            # Краткая проверка, не упал ли сразу аппаратный кодек
+            threading.Thread(
+                target=self._drain_stderr, args=(self.ffmpeg_proc,), daemon=True
+            ).start()
+
             time.sleep(0.25)
             if self.ffmpeg_proc.poll() is not None:
-                err_msg = ""
-                if self.ffmpeg_proc.stderr:
-                    err_msg = self.ffmpeg_proc.stderr.read().decode("utf-8", errors="replace")
+                err_msg = "\n".join(self.ffmpeg_stderr_tail)
                 messagebox.showerror(
                     "Ошибка кодека FFmpeg",
                     "Не удалось запустить запись с кодеком {}.\n"
@@ -1021,15 +1145,22 @@ class WebcamRecorderApp:
         self.writer_thread.start()
 
     def _writer_loop(self) -> None:
-        while self.is_recording:
+        while True:
             try:
-                frame_bytes = self.frame_queue.get(timeout=0.5)
+                frame_bytes = self.frame_queue.get(timeout=0.2)
             except queue.Empty:
+                if not self.is_recording:
+                    break
                 continue
 
-            if self.ffmpeg_proc and self.ffmpeg_proc.stdin:
+            if frame_bytes is None:
+                break
+
+            proc = self.ffmpeg_proc
+            if proc and proc.stdin and proc.poll() is None:
                 try:
-                    self.ffmpeg_proc.stdin.write(frame_bytes)
+                    proc.stdin.write(frame_bytes)
+                    proc.stdin.flush()
                 except Exception:
                     break
 
@@ -1040,21 +1171,45 @@ class WebcamRecorderApp:
             try:
                 if proc.stdin:
                     proc.stdin.close()
-                proc.wait(timeout=8)
             except Exception:
-                proc.kill()
+                pass
+            try:
+                proc.wait(timeout=6)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
 
     def stop_recording(self) -> None:
-        if not self.is_recording:
+        if not self.is_recording or self.is_stopping:
             return
         self.is_recording = False
+        self.is_stopping = True
+        self.btn_record.config(text="Сохранение файла...", state="disabled")
+        self.status_var.set("Завершение записи и финализация файла...")
+
+        try:
+            self.frame_queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+        threading.Thread(target=self._finalize_recording_worker, daemon=True).start()
+
+    def _finalize_recording_worker(self) -> None:
         if self.writer_thread is not None:
             self.writer_thread.join(timeout=2.0)
             self.writer_thread = None
 
         self._close_ffmpeg_segment()
-        self.btn_record.config(text="● Начать запись (F9)")
+        self.root.after(0, self._on_recording_stopped)
+
+    def _on_recording_stopped(self) -> None:
+        self.is_stopping = False
+        self.btn_record.config(text="● Начать запись (F9)", state="normal")
         self._set_controls_state("readonly")
+        self.log("Запись остановлена: {}".format(self.current_output_file))
         self.status_var.set(
             "Запись сохранена: {}".format(os.path.basename(self.current_output_file))
         )
@@ -1104,7 +1259,10 @@ class WebcamRecorderApp:
 
             file_size_mb = 0.0
             if os.path.isfile(self.current_output_file):
-                file_size_mb = os.path.getsize(self.current_output_file) / (1024.0 * 1024.0)
+                try:
+                    file_size_mb = os.stat(self.current_output_file).st_size / (1024.0 * 1024.0)
+                except Exception:
+                    pass
 
             self.rec_timer_var.set(
                 "{:02d}:{:02d}:{:02d} | {:.2f} МБ".format(hh, mm, ss, file_size_mb)
@@ -1131,7 +1289,7 @@ class WebcamRecorderApp:
             if split_sec > 0 and (time.time() - self.segment_start_time) >= split_sec:
                 self._close_ffmpeg_segment()
                 self._spawn_ffmpeg_segment()
-        else:
+        elif not self.is_stopping:
             self.recalculate_storage()
 
         self.root.after(1000, self._periodic_update)
@@ -1140,7 +1298,14 @@ class WebcamRecorderApp:
         self._save_config()
         self.preview_running = False
         if self.is_recording:
-            self.stop_recording()
+            self.is_recording = False
+            try:
+                self.frame_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            if self.writer_thread is not None:
+                self.writer_thread.join(timeout=1.5)
+            self._close_ffmpeg_segment()
         if self.cap is not None:
             self.cap.release()
         if self.tray_icon is not None:
